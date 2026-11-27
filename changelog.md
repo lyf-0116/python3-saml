@@ -1,4 +1,9 @@
 # python3-saml changelog
+### Unreleased
+- Correlate SAML Responses with the stored AuthNRequest ID and consume that ID after validation
+- Reject replayed assertion IDs with expiration-aware cleanup and optional shared replay stores
+- Control IdP-initiated responses with the `allowUnrequestedResponse` setting
+
 ### 1.16.0 (Oct 9, 2023)
 - [#364](https://github.com/SAML-Toolkits/python3-saml/commit/d1bfaeb17a786735827b8252b91deafde29dabd8) Improve get_metadata method from Parser, allowing to set headers
 - Fix WantAuthnRequestsSigned parser

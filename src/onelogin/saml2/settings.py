@@ -355,6 +355,7 @@ class OneLogin_Saml2_Settings(object):
         self._security.setdefault('requestedAuthnContext', True)
         self._security.setdefault('requestedAuthnContextComparison', 'exact')
         self._security.setdefault('failOnAuthnContextMismatch', False)
+        self._security.setdefault('allowUnrequestedResponse', True)
 
     def check_settings(self, settings):
         """

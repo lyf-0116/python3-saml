@@ -104,14 +104,26 @@ class OneLogin_Saml2_Response(object):
                 security = self._settings.get_security_data()
                 current_url = OneLogin_Saml2_Utils.get_self_url_no_query(request_data)
 
-                # Check if the InResponseTo of the Response matchs the ID of the AuthNRequest (requestId) if provided
-                in_response_to = self.get_in_response_to()
-                if in_response_to is not None and request_id is not None:
+                # Check the correlation between the Response and the AuthNRequest.
+                response_in_response_to = self.get_in_response_to()
+                assertion_in_response_to = self.get_assertion_in_response_to()
+                in_response_to = response_in_response_to or assertion_in_response_to
+                if request_id is not None:
+                    if in_response_to is None:
+                        raise OneLogin_Saml2_ValidationError(
+                            "The Response does not contain an InResponseTo attribute",
+                            OneLogin_Saml2_ValidationError.WRONG_INRESPONSETO,
+                        )
                     if in_response_to != request_id:
                         raise OneLogin_Saml2_ValidationError(
                             "The InResponseTo of the Response: %s, does not match the ID of the AuthNRequest sent by the SP: %s" % (in_response_to, request_id),
                             OneLogin_Saml2_ValidationError.WRONG_INRESPONSETO,
                         )
+                elif not self._allows_unrequested_response():
+                    raise OneLogin_Saml2_ValidationError(
+                        "The Response was not requested and unsolicited responses are not allowed",
+                        OneLogin_Saml2_ValidationError.UNSOLICITED_RESPONSE,
+                    )
 
                 if not self.encrypted and security["wantAssertionsEncrypted"]:
                     raise OneLogin_Saml2_ValidationError("The assertion of the Response is not encrypted and the SP require it", OneLogin_Saml2_ValidationError.NO_ENCRYPTED_ASSERTION)
@@ -328,6 +340,30 @@ class OneLogin_Saml2_Response(object):
         :rtype: str
         """
         return self.document.get("InResponseTo")
+
+    def get_assertion_in_response_to(self):
+        """
+        Gets the InResponseTo value carried by SubjectConfirmationData.
+
+        :returns: InResponseTo of the Assertion or None if it is not present
+        :rtype: str|None
+        """
+        subject_confirmation_nodes = self._query_assertion("/saml:Subject/saml:SubjectConfirmation/saml:SubjectConfirmationData[@InResponseTo]")
+        if subject_confirmation_nodes:
+            return subject_confirmation_nodes[0].get("InResponseTo")
+        return None
+
+    def get_assertion_conditions_not_on_or_after(self):
+        """
+        Gets the NotOnOrAfter value of the Assertion Conditions element.
+
+        :returns: NotOnOrAfter of the Assertion Conditions or None if it is not present
+        :rtype: unix/posix timestamp|None
+        """
+        conditions_nodes = self._query_assertion("/saml:Conditions[@NotOnOrAfter]")
+        if conditions_nodes:
+            return OneLogin_Saml2_Utils.parse_SAML_to_time(conditions_nodes[0].get("NotOnOrAfter"))
+        return None
 
     def get_issuers(self):
         """
@@ -773,6 +809,13 @@ class OneLogin_Saml2_Response(object):
         After executing a validation process, if it fails this method returns the cause
         """
         return self._error
+
+    def _allows_unrequested_response(self):
+        security = self._settings.get_security_data()
+        for setting in ("allowUnsolicitedResponse", "allowIdpInitiated", "allowUnrequestedResponse"):
+            if setting in security:
+                return bool(security[setting])
+        return True
 
     def get_xml_document(self):
         """

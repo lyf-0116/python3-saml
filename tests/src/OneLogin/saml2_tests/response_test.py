@@ -1795,6 +1795,33 @@ class OneLogin_Saml2_Response_Test(unittest.TestCase):
 
         self.assertTrue(response.is_valid({"https": "on", "http_host": "pitbulk.no-ip.org", "script_name": "newonelogin/demo1/index.php?acs"}))
 
+    def testRejectsUnrequestedResponseWhenDisabled(self):
+        settings_info = self.loadSettingsJSON()
+        settings_info["strict"] = True
+        settings_info["idp"]["entityId"] = "https://pitbulk.no-ip.org/simplesaml/saml2/idp/metadata.php"
+        settings_info["sp"]["entityId"] = "https://pitbulk.no-ip.org/newonelogin/demo1/metadata.php"
+        settings_info["security"]["allowUnrequestedResponse"] = False
+
+        settings = OneLogin_Saml2_Settings(settings_info)
+        xml = self.file_contents(join(self.data_path, "responses", "valid_response_without_inresponseto.xml.base64"))
+        response = OneLogin_Saml2_Response(settings, xml)
+
+        self.assertFalse(response.is_valid({"https": "on", "http_host": "pitbulk.no-ip.org", "script_name": "newonelogin/demo1/index.php?acs"}))
+        self.assertIn("unsolicited responses are not allowed", response.get_error())
+
+    def testUsesAssertionInResponseToForKnownRequest(self):
+        settings_info = self.loadSettingsJSON()
+        settings_info["strict"] = True
+        settings_info["idp"]["entityId"] = "https://pitbulk.no-ip.org/simplesaml/saml2/idp/metadata.php"
+        settings_info["sp"]["entityId"] = "https://pitbulk.no-ip.org/newonelogin/demo1/metadata.php"
+
+        settings = OneLogin_Saml2_Settings(settings_info)
+        xml = self.file_contents(join(self.data_path, "responses", "valid_response_without_inresponseto.xml.base64"))
+        response = OneLogin_Saml2_Response(settings, xml)
+
+        request_id = "ONELOGIN_5fe9d6e499b2f0913206aab3f7191729049bb807"
+        self.assertTrue(response.is_valid({"https": "on", "http_host": "pitbulk.no-ip.org", "script_name": "newonelogin/demo1/index.php?acs"}, request_id))
+
     def testIsValidRaisesExceptionWhenRaisesArgumentIsTrue(self):
         """
         Tests that the internal exception gets raised if the raise parameter

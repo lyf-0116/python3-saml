@@ -510,7 +510,20 @@ In addition to the required settings data (idp, sp), extra settings can be defin
         // If the toolkit receive a message signed with a
         // deprecated algorithm (defined at the constant class)
         // will raise an error and reject the message
-        "rejectDeprecatedAlgorithm": true
+        "rejectDeprecatedAlgorithm": true,
+
+        // Allow IdP-initiated responses, which have no InResponseTo value.
+        // With strict mode enabled, SP-initiated responses are correlated
+        // with their AuthNRequest.
+        "allowUnrequestedResponse": true,
+
+        // How long an assertion without an explicit expiration is tracked
+        // for replay protection, in seconds.
+        "assertionReplayTTL": 86400,
+
+        // Optional shared replay store. It must implement
+        // consume(assertion_id, expires_at) atomically.
+        // "replayStore": my_replay_store
     },
 
     // Contact information template, it is recommended to suply a
@@ -994,9 +1007,11 @@ The ``x509certMulti`` is an array with 2 keys:
 
 ### Replay attacks ###
 
-In order to avoid replay attacks, you can store the ID of the SAML messages already processed, to avoid processing them twice. Since the Messages expires and will be invalidated due that fact, you don't need to store those IDs longer than the time frame that you currently accepting.
+The toolkit records consumed assertion IDs and rejects a second validation of the same assertion. Records are removed after the assertion expires. The default `OneLogin_Saml2_InMemoryReplayStore` only protects one process, so deployments with multiple workers should provide a shared store implementing `OneLogin_Saml2_ReplayStore.consume(assertion_id, expires_at)`. The call must atomically return `False` when the assertion was already consumed and `True` after recording it.
 
-Get the ID of the last processed message/assertion with the ``get_last_message_id/get_last_assertion_id`` method of the ``Auth`` object.
+Pass the shared store through the `replay_store` argument of `OneLogin_Saml2_Auth`, or configure it as `security.replayStore`. The `OneLogin_Saml2_InMemoryReplayStore` implementation is also available for single-process deployments.
+
+With strict mode enabled, SP-initiated responses must match the stored AuthNRequest ID. IdP-initiated responses have no `InResponseTo` value and are controlled by the `security.allowUnrequestedResponse` setting.
 
 
 ### Main classes and methods ###

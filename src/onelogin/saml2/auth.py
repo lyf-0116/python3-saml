@@ -16,10 +16,15 @@ from onelogin.saml2.authn_request import OneLogin_Saml2_Authn_Request
 from onelogin.saml2.constants import OneLogin_Saml2_Constants
 from onelogin.saml2.logout_request import OneLogin_Saml2_Logout_Request
 from onelogin.saml2.logout_response import OneLogin_Saml2_Logout_Response
+from onelogin.saml2.replay import OneLogin_Saml2_InMemoryReplayStore
 from onelogin.saml2.response import OneLogin_Saml2_Response
 from onelogin.saml2.settings import OneLogin_Saml2_Settings
 from onelogin.saml2.utils import OneLogin_Saml2_Utils, OneLogin_Saml2_Error, OneLogin_Saml2_ValidationError
 from onelogin.saml2.xmlparser import tostring
+
+
+DEFAULT_ASSERTION_REPLAY_TTL = 24 * 60 * 60
+_DEFAULT_REPLAY_STORE = OneLogin_Saml2_InMemoryReplayStore()
 
 
 class OneLogin_Saml2_Auth(object):
@@ -37,7 +42,7 @@ class OneLogin_Saml2_Auth(object):
     logout_response_class = OneLogin_Saml2_Logout_Response
     response_class = OneLogin_Saml2_Response
 
-    def __init__(self, request_data, old_settings=None, custom_base_path=None):
+    def __init__(self, request_data, old_settings=None, custom_base_path=None, replay_store=None):
         """
         Initializes the SP SAML instance.
 
@@ -49,6 +54,9 @@ class OneLogin_Saml2_Auth(object):
 
         :param custom_base_path: Optional. Path where are stored the settings file and the cert folder
         :type custom_base_path: string
+
+        :param replay_store: Optional. Shared store used to reject replayed assertions.
+        :type replay_store: OneLogin_Saml2_ReplayStore
         """
         self._request_data = request_data
         if isinstance(old_settings, OneLogin_Saml2_Settings):
@@ -75,6 +83,7 @@ class OneLogin_Saml2_Auth(object):
         self._last_response = None
         self._last_response_in_response_to = None
         self._last_assertion_not_on_or_after = None
+        self._replay_store = self._resolve_replay_store(replay_store)
 
     def get_settings(self):
         """
@@ -122,14 +131,35 @@ class OneLogin_Saml2_Auth(object):
         """
         self._errors = []
         self._error_reason = None
+        self._authenticated = False
 
         if "post_data" in self._request_data and "SAMLResponse" in self._request_data["post_data"]:
             # AuthnResponse -- HTTP_POST Binding
             response = self.response_class(self._settings, self._request_data["post_data"]["SAMLResponse"])
             self._last_response = response.get_xml_document()
 
-            if response.is_valid(self._request_data, request_id):
-                self.store_valid_response(response)
+            if request_id is None:
+                request_id = self._last_request_id
+
+            try:
+                is_valid = response.is_valid(self._request_data, request_id)
+            finally:
+                if request_id is not None and self._last_request_id == request_id:
+                    self._last_request_id = None
+
+            if is_valid:
+                replay_error = None
+                try:
+                    if not self._consume_assertion(response):
+                        replay_error = "Replay attack detected: the assertion has already been processed"
+                except Exception as err:
+                    replay_error = "Unable to verify assertion replay protection: %s" % err
+
+                if replay_error is None:
+                    self.store_valid_response(response)
+                else:
+                    self._errors.append("invalid_response")
+                    self._error_reason = replay_error
             else:
                 self._errors.append("invalid_response")
                 self._error_reason = response.get_error()
@@ -137,6 +167,53 @@ class OneLogin_Saml2_Auth(object):
         else:
             self._errors.append("invalid_binding")
             raise OneLogin_Saml2_Error("SAML Response not found, Only supported HTTP_POST Binding", OneLogin_Saml2_Error.SAML_RESPONSE_NOT_FOUND)
+
+    def _resolve_replay_store(self, replay_store):
+        if replay_store is not None:
+            return replay_store
+
+        security = self._settings.get_security_data()
+        for setting in ("replayStore", "assertionReplayStore", "replayCache", "assertionReplayCache"):
+            if security.get(setting) is not None:
+                return security[setting]
+        return _DEFAULT_REPLAY_STORE
+
+    def _consume_assertion(self, response):
+        assertion_id = response.get_assertion_id()
+        if assertion_id is None:
+            return True
+
+        expires_at = self._get_assertion_expiration(response)
+        consume = getattr(self._replay_store, "consume", None)
+        if callable(consume):
+            return consume(assertion_id, expires_at) is not False
+
+        is_used = getattr(self._replay_store, "is_used", None)
+        add = getattr(self._replay_store, "add", None)
+        if callable(is_used) and callable(add):
+            if is_used(assertion_id):
+                return False
+            add(assertion_id, expires_at)
+            return True
+        raise TypeError("The replay store must implement consume() or is_used() and add()")
+
+    def _get_assertion_expiration(self, response):
+        now = OneLogin_Saml2_Utils.now()
+        security = self._settings.get_security_data()
+        ttl = security.get("assertionReplayTTL", DEFAULT_ASSERTION_REPLAY_TTL)
+        expirations = []
+
+        for getter in ("get_assertion_not_on_or_after", "get_assertion_conditions_not_on_or_after", "get_session_not_on_or_after"):
+            method = getattr(response, getter, None)
+            if callable(method):
+                expiration = method()
+                if expiration is not None:
+                    expirations.append(expiration)
+
+        if expirations:
+            return min(expirations)
+
+        return now + ttl
 
     def process_slo(self, keep_local_session=False, request_id=None, delete_session_cb=None):
         """

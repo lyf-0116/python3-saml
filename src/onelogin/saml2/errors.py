@@ -110,6 +110,8 @@ class OneLogin_Saml2_ValidationError(Exception):
     AUTHN_CONTEXT_MISMATCH = 45
     DEPRECATED_SIGNATURE_METHOD = 46
     DEPRECATED_DIGEST_METHOD = 47
+    UNSOLICITED_RESPONSE = 48
+    ASSERTION_REPLAY = 49
 
     def __init__(self, message, code=0, errors=None):
         """

@@ -7,8 +7,9 @@ from os.path import dirname, join, exists
 import unittest
 
 from onelogin.saml2 import compat
-from onelogin.saml2.auth import OneLogin_Saml2_Auth
+from onelogin.saml2.auth import OneLogin_Saml2_Auth, _DEFAULT_REPLAY_STORE
 from onelogin.saml2.constants import OneLogin_Saml2_Constants
+from onelogin.saml2.replay import OneLogin_Saml2_InMemoryReplayStore
 from onelogin.saml2.settings import OneLogin_Saml2_Settings
 from onelogin.saml2.utils import OneLogin_Saml2_Utils, OneLogin_Saml2_Error
 from onelogin.saml2.logout_request import OneLogin_Saml2_Logout_Request
@@ -22,6 +23,12 @@ except ImportError:
 class OneLogin_Saml2_Auth_Test(unittest.TestCase):
     data_path = join(dirname(dirname(dirname(dirname(__file__)))), "data")
     settings_path = join(dirname(dirname(dirname(dirname(__file__)))), "settings")
+
+    def setUp(self):
+        _DEFAULT_REPLAY_STORE.clear()
+
+    def tearDown(self):
+        _DEFAULT_REPLAY_STORE.clear()
 
     # assertRaisesRegexp deprecated on python3
     def assertRaisesRegex(self, exception, regexp, msg=None):
@@ -229,6 +236,64 @@ class OneLogin_Saml2_Auth_Test(unittest.TestCase):
         self.assertEqual("urn:oasis:names:tc:SAML:1.1:nameid-format:emailAddress", auth.get_nameid_format())
         self.assertIsNone(auth.get_nameid_nq())
         self.assertEqual("http://stuff.com/endpoints/metadata.php", auth.get_nameid_spnq())
+
+    def testProcessResponseUsesStoredRequestId(self):
+        settings = self.loadSettingsJSON()
+        settings["strict"] = True
+        request_data = {
+            "https": "on",
+            "http_host": "pitbulk.no-ip.org",
+            "script_name": "/newonelogin/demo1/index.php?acs",
+            "post_data": {"SAMLResponse": self.file_contents(join(self.data_path, "responses", "valid_response.xml.base64"))},
+        }
+        auth = OneLogin_Saml2_Auth(request_data, old_settings=settings, replay_store=OneLogin_Saml2_InMemoryReplayStore())
+        auth._last_request_id = "ONELOGIN_5fe9d6e499b2f0913206aab3f7191729049bb807"
+
+        auth.process_response()
+
+        self.assertTrue(auth.is_authenticated())
+        self.assertIsNone(auth.get_last_request_id())
+
+    def testProcessResponseRejectsMismatchedStoredRequestId(self):
+        settings = self.loadSettingsJSON()
+        settings["strict"] = True
+        request_data = {
+            "https": "on",
+            "http_host": "pitbulk.no-ip.org",
+            "script_name": "/newonelogin/demo1/index.php?acs",
+            "post_data": {"SAMLResponse": self.file_contents(join(self.data_path, "responses", "valid_response.xml.base64"))},
+        }
+        auth = OneLogin_Saml2_Auth(request_data, old_settings=settings, replay_store=OneLogin_Saml2_InMemoryReplayStore())
+        auth._last_request_id = "invalid"
+
+        auth.process_response()
+
+        self.assertFalse(auth.is_authenticated())
+        self.assertEqual(["invalid_response"], auth.get_errors())
+        self.assertIn("does not match the ID of the AuthNRequest", auth.get_last_error_reason())
+        self.assertIsNone(auth.get_last_request_id())
+
+    def testProcessResponseRejectsReplayedAssertion(self):
+        settings = self.loadSettingsJSON()
+        request_data = {
+            "http_host": "example.com",
+            "script_name": "/index.html",
+            "post_data": {"SAMLResponse": self.file_contents(join(self.data_path, "responses", "valid_response.xml.base64"))},
+        }
+        replay_store = OneLogin_Saml2_InMemoryReplayStore()
+
+        first_auth = OneLogin_Saml2_Auth(request_data, old_settings=settings, replay_store=replay_store)
+        first_auth.process_response()
+        self.assertTrue(first_auth.is_authenticated())
+
+        first_auth.process_response()
+        self.assertFalse(first_auth.is_authenticated())
+
+        second_auth = OneLogin_Saml2_Auth(request_data, old_settings=settings, replay_store=replay_store)
+        second_auth.process_response()
+        self.assertFalse(second_auth.is_authenticated())
+        self.assertEqual(["invalid_response"], second_auth.get_errors())
+        self.assertIn("Replay attack detected", second_auth.get_last_error_reason())
 
     def testRedirectTo(self):
         """
@@ -1446,6 +1511,7 @@ class OneLogin_Saml2_Auth_Test(unittest.TestCase):
         request_data["https"] = "on"
         request_data["http_host"] = "pitbulk.no-ip.org"
         request_data["script_name"] = "/newonelogin/demo1/index.php?acs"
+        _DEFAULT_REPLAY_STORE.clear()
         auth = OneLogin_Saml2_Auth(request_data, old_settings=settings)
         auth.process_response()
         self.assertEqual(len(auth.get_errors()), 0)
