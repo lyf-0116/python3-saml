@@ -472,10 +472,23 @@ In addition to the required settings data (idp, sp), extra settings can be defin
         // Set true or don't present this parameter and you will get an AuthContext 'exact' 'urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport'
         // Set an array with the possible auth context values: array ('urn:oasis:names:tc:SAML:2.0:ac:classes:Password', 'urn:oasis:names:tc:SAML:2.0:ac:classes:X509'),
         "requestedAuthnContext": true,
-	// Allows the authn comparison parameter to be set, defaults to 'exact' if the setting is not present.
+        // Allows the authn comparison parameter to be set, defaults to 'exact' if the setting is not present.
+        // Supported values: 'exact', 'minimum', 'maximum' and 'better'. The comparison is also
+        // applied when validating the response: 'minimum' accepts a returned context at least as
+        // strong as a requested one, 'maximum' accepts one no stronger, 'better' requires a
+        // strictly stronger one and 'exact' requires an equal one.
         "requestedAuthnContextComparison": "exact",
-        // Set to true to check that the AuthnContext(s) received match(es) the requested.
+        // When requestedAuthnContext is a list, the AuthnContext(s) received are always checked
+        // against the requested ones. Set to true to reject the response on a mismatch;
+        // leave false (default) to only log a warning and continue.
         "failOnAuthnContextMismatch": false,
+        // Maps IdP-specific AuthnContext URIs onto the canonical ones used in
+        // requestedAuthnContext, so that equivalent contexts match. Comparison is
+        // case-insensitive. Aliased contexts inherit the strength rank of the canonical
+        // context for the 'minimum'/'maximum'/'better' comparisons.
+        "authnContextAliases": {
+            "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport": ["urn:example:idp:authn-context:mfa"]
+        },
 
         // In some environment you will need to set how long the published metadata of the Service Provider gonna be valid.
         // is possible to not set the 2 following parameters (or set to null) and default values will be set (2 days, 1 week)

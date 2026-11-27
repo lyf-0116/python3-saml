@@ -7,10 +7,86 @@ SAML Response class of SAML Python Toolkit.
 
 """
 
+import logging
 from copy import deepcopy
 from onelogin.saml2.constants import OneLogin_Saml2_Constants
 from onelogin.saml2.utils import OneLogin_Saml2_Utils, OneLogin_Saml2_Error, OneLogin_Saml2_ValidationError, return_false_on_exception
 from onelogin.saml2.xml_utils import OneLogin_Saml2_XML
+
+logger = logging.getLogger(__name__)
+
+# Relative strength of the standard SAML 2.0 authentication context classes,
+# used to evaluate the "minimum", "maximum" and "better" comparison methods.
+# Custom/unknown contexts carry no rank and only match by equality; map them
+# onto a known class with the authnContextAliases security setting to give
+# them a rank.
+AUTHN_CONTEXT_CLASS_STRENGTH = {
+    OneLogin_Saml2_Constants.AC_UNSPECIFIED.lower(): 0,
+    OneLogin_Saml2_Constants.AC_PASSWORD.lower(): 10,
+    OneLogin_Saml2_Constants.AC_PASSWORD_PROTECTED.lower(): 20,
+    OneLogin_Saml2_Constants.AC_KERBEROS.lower(): 30,
+    OneLogin_Saml2_Constants.AC_X509.lower(): 40,
+    OneLogin_Saml2_Constants.AC_SMARTCARD.lower(): 50,
+    "urn:oasis:names:tc:SAML:2.0:ac:classes:timesynctoken": 60,
+}
+
+
+def _build_authn_context_alias_map(aliases):
+    """
+    Builds a lowercase alias -> canonical map from the authnContextAliases
+    security setting ({canonical URI: [alias URI, ...]}).
+    """
+    alias_map = {}
+    for canonical, alias_values in aliases.items():
+        if isinstance(alias_values, str):
+            alias_values = [alias_values]
+        canonical_normalized = canonical.strip().lower()
+        for alias in alias_values:
+            alias_map[alias.strip().lower()] = canonical_normalized
+    return alias_map
+
+
+def _normalize_authn_context(context, alias_map):
+    normalized = context.strip().lower()
+    return alias_map.get(normalized, normalized)
+
+
+def _authn_context_strength(context):
+    return AUTHN_CONTEXT_CLASS_STRENGTH.get(context)
+
+
+def _authn_context_satisfies(returned, requested, comparison):
+    """
+    Checks one normalized returned context against one normalized requested
+    context using the given comparison method (exact/minimum/maximum/better).
+    """
+    if comparison == "exact":
+        return returned == requested
+    if returned == requested:
+        # Equal strength always satisfies minimum/maximum, never better.
+        return comparison in ("minimum", "maximum")
+    returned_strength = _authn_context_strength(returned)
+    requested_strength = _authn_context_strength(requested)
+    if returned_strength is None or requested_strength is None:
+        return False
+    if comparison == "minimum":
+        return returned_strength >= requested_strength
+    if comparison == "maximum":
+        return returned_strength <= requested_strength
+    if comparison == "better":
+        return returned_strength > requested_strength
+    return False
+
+
+def _authn_context_matches(returned_contexts, requested_contexts, comparison, alias_map):
+    if comparison not in ("exact", "minimum", "maximum", "better"):
+        comparison = "exact"
+    requested = [_normalize_authn_context(context, alias_map) for context in requested_contexts]
+    for returned_context in returned_contexts:
+        returned = _normalize_authn_context(returned_context, alias_map)
+        if any(_authn_context_satisfies(returned, wanted, comparison) for wanted in requested):
+            return True
+    return False
 
 
 class OneLogin_Saml2_Response(object):
@@ -132,17 +208,26 @@ class OneLogin_Saml2_Response(object):
                 if not self.check_one_authnstatement():
                     raise OneLogin_Saml2_ValidationError("The Assertion must include an AuthnStatement element", OneLogin_Saml2_ValidationError.WRONG_NUMBER_OF_AUTHSTATEMENTS)
 
-                # Checks that the response has all of the AuthnContexts that we provided in the request.
-                # Only check if failOnAuthnContextMismatch is true and requestedAuthnContext is set to a list.
+                # Checks that the AuthnContext(s) of the response satisfy the requestedAuthnContext
+                # sent in the AuthNRequest, honoring the requestedAuthnContextComparison method.
+                # Runs whenever requestedAuthnContext is a list of expected contexts; a mismatch
+                # rejects the response when failOnAuthnContextMismatch is enabled, otherwise it
+                # is only logged as a warning.
                 requested_authn_contexts = security["requestedAuthnContext"]
-                if security["failOnAuthnContextMismatch"] and requested_authn_contexts and requested_authn_contexts is not True:
+                if requested_authn_contexts and requested_authn_contexts is not True:
                     authn_contexts = self.get_authn_contexts()
-                    unmatched_contexts = set(authn_contexts).difference(requested_authn_contexts)
-                    if unmatched_contexts:
-                        raise OneLogin_Saml2_ValidationError(
-                            'The AuthnContext "%s" was not a requested context "%s"' % (", ".join(unmatched_contexts), ", ".join(requested_authn_contexts)),
-                            OneLogin_Saml2_ValidationError.AUTHN_CONTEXT_MISMATCH,
+                    comparison = str(security.get("requestedAuthnContextComparison", "exact")).lower()
+                    alias_map = _build_authn_context_alias_map(security.get("authnContextAliases") or {})
+                    if not _authn_context_matches(authn_contexts, requested_authn_contexts, comparison, alias_map):
+                        mismatch_msg = 'The AuthnContext "%s" was not a requested context "%s"' % (
+                            ", ".join(authn_contexts), ", ".join(requested_authn_contexts)
                         )
+                        if security["failOnAuthnContextMismatch"]:
+                            raise OneLogin_Saml2_ValidationError(
+                                mismatch_msg,
+                                OneLogin_Saml2_ValidationError.AUTHN_CONTEXT_MISMATCH,
+                            )
+                        logger.warning("SAML Response AuthnContext mismatch: %s", mismatch_msg)
 
                 # Checks that there is at least one AttributeStatement if required
                 attribute_statement_nodes = self._query_assertion("/saml:AttributeStatement")

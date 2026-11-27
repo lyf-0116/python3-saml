@@ -1183,6 +1183,112 @@ class OneLogin_Saml2_Response_Test(unittest.TestCase):
         response.is_valid(request_data)
         self.assertIn("The response was received at", response.get_error())
 
+    def _response_with_authn_context(self, context):
+        message = self.file_contents(join(self.data_path, "responses", "valid_response.xml.base64"))
+        xml = compat.to_string(OneLogin_Saml2_Utils.b64decode(message))
+        xml = xml.replace("urn:oasis:names:tc:SAML:2.0:ac:classes:Password", context)
+        return OneLogin_Saml2_Utils.b64encode(xml)
+
+    def _authn_context_settings(self, requested, comparison="exact", fail=True, aliases=None):
+        settings_dict = self.loadSettingsJSON()
+        settings_dict["security"]["requestedAuthnContext"] = requested
+        settings_dict["security"]["requestedAuthnContextComparison"] = comparison
+        settings_dict["security"]["failOnAuthnContextMismatch"] = fail
+        if aliases is not None:
+            settings_dict["security"]["authnContextAliases"] = aliases
+        settings_dict["strict"] = True
+        return OneLogin_Saml2_Settings(settings_dict)
+
+    def _assert_authn_context_rejected(self, settings, message):
+        response = OneLogin_Saml2_Response(settings, message)
+        self.assertFalse(response.is_valid(self.get_request_data()))
+        self.assertIn("was not a requested context", response.get_error())
+
+    def _assert_authn_context_accepted(self, settings, message):
+        response = OneLogin_Saml2_Response(settings, message)
+        response.is_valid(self.get_request_data())
+        # check that we got as far as destination validation, which comes later
+        self.assertIn("The response was received at", response.get_error())
+
+    def testIsValidAuthenticationContextComparisonMinimum(self):
+        """
+        Tests that the 'minimum' comparison accepts a returned AuthnContext
+        at least as strong as the requested one.
+        """
+        password_context = "urn:oasis:names:tc:SAML:2.0:ac:classes:Password"
+        ppt_context = "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport"
+        x509_context = "urn:oasis:names:tc:SAML:2.0:ac:classes:X509"
+        settings = self._authn_context_settings([ppt_context], comparison="minimum")
+
+        # weaker context is rejected
+        self._assert_authn_context_rejected(settings, self._response_with_authn_context(password_context))
+        # equal and stronger contexts are accepted
+        self._assert_authn_context_accepted(settings, self._response_with_authn_context(ppt_context))
+        self._assert_authn_context_accepted(settings, self._response_with_authn_context(x509_context))
+
+    def testIsValidAuthenticationContextComparisonBetter(self):
+        """
+        Tests that the 'better' comparison only accepts a returned AuthnContext
+        strictly stronger than the requested one.
+        """
+        password_context = "urn:oasis:names:tc:SAML:2.0:ac:classes:Password"
+        ppt_context = "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport"
+        settings = self._authn_context_settings([password_context], comparison="better")
+
+        # equal strength is not enough
+        self._assert_authn_context_rejected(settings, self._response_with_authn_context(password_context))
+        # a stronger context is accepted
+        self._assert_authn_context_accepted(settings, self._response_with_authn_context(ppt_context))
+
+    def testIsValidAuthenticationContextComparisonMaximum(self):
+        """
+        Tests that the 'maximum' comparison accepts a returned AuthnContext
+        no stronger than the requested one.
+        """
+        password_context = "urn:oasis:names:tc:SAML:2.0:ac:classes:Password"
+        ppt_context = "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport"
+        x509_context = "urn:oasis:names:tc:SAML:2.0:ac:classes:X509"
+        settings = self._authn_context_settings([ppt_context], comparison="maximum")
+
+        self._assert_authn_context_accepted(settings, self._response_with_authn_context(password_context))
+        self._assert_authn_context_rejected(settings, self._response_with_authn_context(x509_context))
+
+    def testIsValidAuthenticationContextAliasesAndCase(self):
+        """
+        Tests that authnContextAliases maps IdP-specific context URIs onto the
+        requested ones and that comparison is case-insensitive.
+        """
+        ppt_context = "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport"
+        custom_context = "urn:example:idp:authn-context:mfa"
+        settings = self._authn_context_settings([ppt_context], aliases={ppt_context: [custom_context]})
+
+        # the aliased custom URI satisfies the requested canonical context
+        self._assert_authn_context_accepted(settings, self._response_with_authn_context(custom_context))
+        # differently capitalized contexts match too
+        self._assert_authn_context_accepted(settings, self._response_with_authn_context(ppt_context.upper()))
+        # unknown contexts still fail
+        self._assert_authn_context_rejected(settings, self._response_with_authn_context("urn:example:idp:authn-context:other"))
+
+    def testIsValidAuthenticationContextWarnOnlyByDefault(self):
+        """
+        Tests that a mismatched AuthnContext is only logged, not rejected, when
+        failOnAuthnContextMismatch is not enabled (the default), even though
+        requestedAuthnContext lists expected contexts.
+        """
+        token_context = "urn:oasis:names:tc:SAML:2.0:ac:classes:TimeSyncToken"
+        password_context = "urn:oasis:names:tc:SAML:2.0:ac:classes:Password"
+        settings_dict = self.loadSettingsJSON()
+        settings_dict["security"]["requestedAuthnContext"] = [token_context]
+        settings_dict["strict"] = True
+        settings = OneLogin_Saml2_Settings(settings_dict)
+
+        response = OneLogin_Saml2_Response(settings, self._response_with_authn_context(password_context))
+        with self.assertLogs("onelogin.saml2.response", level="WARNING") as log_cm:
+            response.is_valid(self.get_request_data())
+        self.assertTrue(any("was not a requested context" in line for line in log_cm.output))
+        # validation continued past the AuthnContext check
+        self.assertIn("The response was received at", response.get_error())
+
     def testIsInValidIssuer(self):
         """
         Tests the is_valid method of the OneLogin_Saml2_Response class
