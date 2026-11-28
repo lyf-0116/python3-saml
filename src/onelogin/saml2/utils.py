@@ -64,6 +64,8 @@ class OneLogin_Saml2_Utils(object):
 
     RESPONSE_SIGNATURE_XPATH = "/samlp:Response/ds:Signature"
     ASSERTION_SIGNATURE_XPATH = "/samlp:Response/saml:Assertion/ds:Signature"
+    LOGOUT_REQUEST_SIGNATURE_XPATH = "/samlp:LogoutRequest/ds:Signature"
+    LOGOUT_RESPONSE_SIGNATURE_XPATH = "/samlp:LogoutResponse/ds:Signature"
 
     TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
     TIME_FORMAT_2 = "%Y-%m-%dT%H:%M:%S.%fZ"
@@ -1024,6 +1026,40 @@ class OneLogin_Saml2_Utils(object):
             if debug:
                 print(e)
             return False
+
+    @staticmethod
+    def logout_signature_required(settings, saml_type):
+        """
+        Returns whether an unsigned logout message must be rejected.
+
+        A per-message setting takes precedence over ``wantMessagesSigned`` so
+        deployments can accept an unsolicited (but signed in the other
+        direction) SLO message from an IdP without disabling signature checks
+        for every SAML message.
+
+        :param settings: Setting data
+        :type settings: OneLogin_Saml2_Settings
+
+        :param saml_type: SAMLRequest | SAMLResponse
+        :type saml_type: string
+
+        :returns: True when unsigned messages of this type must be rejected
+        :rtype: boolean
+        """
+        security = settings.get_security_data()
+        if saml_type == "SAMLRequest":
+            required = security.get("wantLogoutRequestSigned", None)
+            if required is None:
+                required = security.get("wantLogoutMessagesSigned", None)
+        else:
+            required = security.get("wantLogoutResponseSigned", None)
+            if required is None:
+                required = security.get("wantLogoutMessagesSigned", None)
+
+        if required is None:
+            required = security.get("wantMessagesSigned", False)
+
+        return bool(settings.is_strict() and required)
 
     @staticmethod
     def normalize_url(url):

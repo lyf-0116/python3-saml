@@ -153,53 +153,66 @@ class OneLogin_Saml2_Auth(object):
         self._errors = []
         self._error_reason = None
 
-        get_data = "get_data" in self._request_data and self._request_data["get_data"]
+        get_data = self._request_data.get("get_data") or dict()
+        post_data = self._request_data.get("post_data") or dict()
+
         if get_data and "SAMLResponse" in get_data:
-            logout_response = self.logout_response_class(self._settings, get_data["SAMLResponse"])
-            self._last_response = logout_response.get_xml()
-            if not self.validate_response_signature(get_data):
-                self._errors.append("invalid_logout_response_signature")
-                self._errors.append("Signature validation failed. Logout Response rejected")
-            elif not logout_response.is_valid(self._request_data, request_id):
-                self._errors.append("invalid_logout_response")
-            elif logout_response.get_status() != OneLogin_Saml2_Constants.STATUS_SUCCESS:
-                self._errors.append("logout_not_success")
-            else:
-                self._last_message_id = logout_response.id
-                if not keep_local_session:
-                    OneLogin_Saml2_Utils.delete_local_session(delete_session_cb)
-
+            return self._process_slo_response(get_data["SAMLResponse"], get_data, request_id, keep_local_session, delete_session_cb)
+        elif post_data and "SAMLResponse" in post_data:
+            return self._process_slo_response(post_data["SAMLResponse"], post_data, request_id, keep_local_session, delete_session_cb)
         elif get_data and "SAMLRequest" in get_data:
-            logout_request = self.logout_request_class(self._settings, get_data["SAMLRequest"])
-            self._last_request = logout_request.get_xml()
-            if not self.validate_request_signature(get_data):
-                self._errors.append("invalid_logout_request_signature")
-                self._errors.append("Signature validation failed. Logout Request rejected")
-            elif not logout_request.is_valid(self._request_data):
-                self._errors.append("invalid_logout_request")
-            else:
-                if not keep_local_session:
-                    OneLogin_Saml2_Utils.delete_local_session(delete_session_cb)
-
-                in_response_to = logout_request.id
-                self._last_message_id = logout_request.id
-                response_builder = self.logout_response_class(self._settings)
-                response_builder.build(in_response_to)
-                self._last_response = response_builder.get_xml()
-                logout_response = response_builder.get_response()
-
-                parameters = {"SAMLResponse": logout_response}
-                if "RelayState" in self._request_data["get_data"]:
-                    parameters["RelayState"] = self._request_data["get_data"]["RelayState"]
-
-                security = self._settings.get_security_data()
-                if security["logoutResponseSigned"]:
-                    self.add_response_signature(parameters, security["signatureAlgorithm"])
-
-                return self.redirect_to(self.get_slo_response_url(), parameters)
+            return self._process_slo_request(get_data["SAMLRequest"], get_data, keep_local_session, delete_session_cb)
+        elif post_data and "SAMLRequest" in post_data:
+            return self._process_slo_request(post_data["SAMLRequest"], post_data, keep_local_session, delete_session_cb)
         else:
             self._errors.append("invalid_binding")
-            raise OneLogin_Saml2_Error("SAML LogoutRequest/LogoutResponse not found. Only supported HTTP_REDIRECT Binding", OneLogin_Saml2_Error.SAML_LOGOUTMESSAGE_NOT_FOUND)
+            raise OneLogin_Saml2_Error("SAML LogoutRequest/LogoutResponse not found. Only supported HTTP_REDIRECT and HTTP_POST Binding", OneLogin_Saml2_Error.SAML_LOGOUTMESSAGE_NOT_FOUND)
+
+    def _process_slo_response(self, message, binding_data, request_id, keep_local_session, delete_session_cb):
+        logout_response = self.logout_response_class(self._settings, message)
+        self._last_response = logout_response.get_xml()
+        if not self._validate_logout_message_signature(logout_response, binding_data, "SAMLResponse"):
+            self._errors.append("invalid_logout_response_signature")
+            self._errors.append("Signature validation failed. Logout Response rejected")
+        elif not logout_response.is_valid(self._request_data, request_id):
+            self._errors.append("invalid_logout_response")
+        elif logout_response.get_status() != OneLogin_Saml2_Constants.STATUS_SUCCESS:
+            self._errors.append("logout_not_success")
+        else:
+            self._last_message_id = logout_response.id
+            if not keep_local_session:
+                OneLogin_Saml2_Utils.delete_local_session(delete_session_cb)
+
+    def _process_slo_request(self, message, binding_data, keep_local_session, delete_session_cb):
+        logout_request = self.logout_request_class(self._settings, message)
+        self._last_request = logout_request.get_xml()
+        if not self._validate_logout_message_signature(logout_request, binding_data, "SAMLRequest"):
+            self._errors.append("invalid_logout_request_signature")
+            self._errors.append("Signature validation failed. Logout Request rejected")
+            return None
+        if not logout_request.is_valid(self._request_data):
+            self._errors.append("invalid_logout_request")
+            return None
+
+        if not keep_local_session:
+            OneLogin_Saml2_Utils.delete_local_session(delete_session_cb)
+
+        in_response_to = logout_request.id
+        self._last_message_id = logout_request.id
+        response_builder = self.logout_response_class(self._settings)
+        response_builder.build(in_response_to)
+        self._last_response = response_builder.get_xml()
+        logout_response = response_builder.get_response()
+
+        parameters = {"SAMLResponse": logout_response}
+        if "RelayState" in binding_data:
+            parameters["RelayState"] = binding_data["RelayState"]
+
+        security = self._settings.get_security_data()
+        if security["logoutResponseSigned"]:
+            self.add_response_signature(parameters, security["signatureAlgorithm"])
+
+        return self.redirect_to(self.get_slo_response_url(), parameters)
 
     def redirect_to(self, url=None, parameters={}):
         """
@@ -623,6 +636,58 @@ class OneLogin_Saml2_Auth(object):
 
         return self._validate_signature(request_data, "SAMLResponse")
 
+    def _validate_logout_message_signature(self, message, binding_data, saml_type):
+        """
+        Single entry point that verifies a Logout Request/Response signature
+        before its content is trusted, regardless of the binding.
+
+        HTTP-Redirect messages carry a detached Signature in the query string,
+        so the signed query string is recomputed and checked as a binary
+        signature. HTTP-POST messages carry an enveloped ds:Signature inside
+        the XML, which is validated with the same IdP cert / fingerprint /
+        multi-cert parameters used for SAML Responses.
+
+        Unsigned messages are accepted when signature validation is not
+        required for that message type, so IdPs that only sign one direction
+        of the single logout flow keep working.
+
+        :param message: The parsed Logout Request or Logout Response object
+        :type message: OneLogin_Saml2_Logout_Request | OneLogin_Saml2_Logout_Response
+
+        :param binding_data: The binding parameters (get_data or post_data)
+        :type binding_data: dict
+
+        :param saml_type: SAMLRequest or SAMLResponse
+        :type saml_type: string
+
+        :return: Whether the message is authentic (or allowed to be unsigned)
+        :rtype: boolean
+        """
+        if "Signature" in binding_data and saml_type in binding_data:
+            if saml_type == "SAMLRequest":
+                return self.validate_request_signature(binding_data)
+            return self.validate_response_signature(binding_data)
+
+        xml = message.get_xml()
+        if saml_type == "SAMLRequest":
+            has_xml_signature = self.logout_request_class.contains_xml_signature(xml)
+            message_class = self.logout_request_class
+        else:
+            has_xml_signature = self.logout_response_class.contains_xml_signature(xml)
+            message_class = self.logout_response_class
+
+        if has_xml_signature:
+            try:
+                return message_class.validate_sign(xml, self._settings, raise_exceptions=True)
+            except Exception as err:
+                self._error_reason = str(err)
+                return False
+
+        if OneLogin_Saml2_Utils.logout_signature_required(self._settings, saml_type):
+            self._error_reason = "The %s is not signed. Rejected." % saml_type
+            return False
+        return True
+
     def _validate_signature(self, data, saml_type, raise_exceptions=False):
         """
         Validate Signature
@@ -642,7 +707,7 @@ class OneLogin_Saml2_Auth(object):
         try:
             signature = data.get("Signature", None)
             if signature is None:
-                if self._settings.is_strict() and self._settings.get_security_data().get("wantMessagesSigned", False):
+                if OneLogin_Saml2_Utils.logout_signature_required(self._settings, saml_type):
                     raise OneLogin_Saml2_ValidationError("The %s is not signed. Rejected." % saml_type, OneLogin_Saml2_ValidationError.NO_SIGNED_MESSAGE)
                 return True
 
