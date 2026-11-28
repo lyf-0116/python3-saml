@@ -8,6 +8,7 @@ Auxiliary class of SAML Python Toolkit.
 """
 
 import base64
+import ipaddress
 import warnings
 from copy import deepcopy
 from datetime import datetime, timezone
@@ -237,6 +238,335 @@ class OneLogin_Saml2_Utils(object):
                 param_prefix = "&"
 
         return url
+
+    @staticmethod
+    def _normalize_hostname(hostname):
+        """
+        Normalizes a hostname for comparison.
+
+        :param hostname: The hostname to normalize
+        :type hostname: string
+
+        :return: The normalized hostname, or None when it is not valid
+        :rtype: string|None
+        """
+        if hostname is None:
+            return None
+        hostname = compat.to_string(hostname).strip().lower()
+        if hostname.startswith("[") and hostname.endswith("]"):
+            hostname = hostname[1:-1]
+        hostname = hostname.rstrip(".")
+        if not hostname or re.search(r"[\s/\\@]", hostname) is not None:
+            return None
+        return hostname
+
+    @staticmethod
+    def _is_ip_address(hostname):
+        """
+        Checks whether a hostname is an IP address.
+        """
+        try:
+            ipaddress.ip_address(hostname)
+            return True
+        except ValueError:
+            return False
+
+    @staticmethod
+    def _parse_trusted_domain(entry):
+        """
+        Parses a trusted redirect domain entry.
+
+        An entry may be a hostname, an origin (``https://app.example.com``),
+        a hostname with a port, or a dict with ``domain``/``host``, ``scheme``,
+        ``port`` and ``allowSubdomains`` keys. Subdomains are trusted by
+        default so deep links to sibling applications keep working.
+
+        :return: A dict describing the trusted entry, or None if invalid
+        :rtype: dict|None
+        """
+        scheme = None
+        port = None
+        explicit_port = False
+        allow_subdomains = True
+
+        if isinstance(entry, dict):
+            raw = entry.get("domain", entry.get("host", entry.get("name", entry.get("url", entry.get("origin")))))
+            scheme = entry.get("scheme", entry.get("protocol", scheme))
+            if "port" in entry:
+                port = entry["port"]
+                explicit_port = port is not None
+            if "allowSubdomains" in entry:
+                allow_subdomains = bool(entry["allowSubdomains"])
+            elif "subdomains" in entry:
+                allow_subdomains = bool(entry["subdomains"])
+        else:
+            raw = entry
+
+        if not isinstance(raw, compat.str_type):
+            return None
+        raw = raw.strip()
+        if not raw:
+            return None
+
+        if "://" in raw:
+            try:
+                parts = urlsplit(raw)
+            except ValueError:
+                return None
+            scheme = parts.scheme.lower() or scheme
+            hostname = parts.hostname
+            try:
+                parsed_port = parts.port
+            except ValueError:
+                return None
+            if parsed_port is not None:
+                port = parsed_port
+                explicit_port = True
+        else:
+            if raw.startswith("*."):
+                raw = raw[2:]
+            elif raw.startswith("."):
+                raw = raw[1:]
+
+            try:
+                parts = urlsplit("//" + raw)
+            except ValueError:
+                return None
+            hostname = parts.hostname
+            try:
+                parsed_port = parts.port
+            except ValueError:
+                return None
+            if parsed_port is not None:
+                port = parsed_port
+                explicit_port = True
+
+        if hostname is not None and hostname.startswith("*."):
+            hostname = hostname[2:]
+        hostname = OneLogin_Saml2_Utils._normalize_hostname(hostname)
+        if hostname is None:
+            return None
+
+        if scheme is not None:
+            scheme = compat.to_string(scheme).lower()
+            if scheme not in ("http", "https"):
+                return None
+
+        if port is not None:
+            try:
+                port = int(port)
+            except (TypeError, ValueError):
+                return None
+            if port < 1 or port > 65535:
+                return None
+
+        return {
+            "host": hostname,
+            "scheme": scheme,
+            "port": port,
+            "explicit_port": explicit_port,
+            "allow_subdomains": allow_subdomains,
+        }
+
+    @staticmethod
+    def _normalize_trusted_domains(trusted_domains):
+        """
+        Normalizes the configured trusted redirect domains.
+
+        :param trusted_domains: Trusted domains, origins or entry dicts
+        :type trusted_domains: list|tuple|set|dict|string
+
+        :return: Normalized trusted domain entries
+        :rtype: list
+        """
+        if not trusted_domains:
+            return []
+
+        if not isinstance(trusted_domains, (compat.str_type, dict, list, tuple, set)):
+            return []
+
+        if isinstance(trusted_domains, dict):
+            if any(key in trusted_domains for key in ("domain", "host", "name", "url", "origin")):
+                entries = [trusted_domains]
+            else:
+                entries = list(trusted_domains.keys())
+        elif isinstance(trusted_domains, compat.str_type):
+            entries = [trusted_domains]
+        else:
+            entries = list(trusted_domains)
+
+        normalized = []
+        for entry in entries:
+            if isinstance(entry, compat.str_type) and "," in entry:
+                entry = [part for part in entry.split(",")]
+            else:
+                entry = [entry]
+            for value in entry:
+                parsed = OneLogin_Saml2_Utils._parse_trusted_domain(value)
+                if parsed is not None:
+                    normalized.append(parsed)
+        return normalized
+
+    @staticmethod
+    def _host_matches(hostname, trusted_host, allow_subdomains=True):
+        """
+        Checks whether a hostname matches a trusted host.
+        """
+        if hostname == trusted_host:
+            return True
+        if allow_subdomains and not OneLogin_Saml2_Utils._is_ip_address(trusted_host):
+            return hostname.endswith("." + trusted_host)
+        return False
+
+    @staticmethod
+    def _parse_http_url(url):
+        """
+        Parses an absolute http(s) URL, returning None for unsafe values.
+        """
+        if not isinstance(url, compat.str_type):
+            return None
+        if url != url.strip() or re.search(r"[\x00-\x20\x7f\\]", url) is not None:
+            return None
+        if re.search("^https?://", url, flags=re.IGNORECASE) is None:
+            return None
+
+        try:
+            parts = urlsplit(url)
+            port = parts.port
+        except ValueError:
+            return None
+
+        if parts.scheme.lower() not in ("http", "https") or not parts.netloc or parts.hostname is None:
+            return None
+        if "@" in parts.netloc:
+            return None
+
+        hostname = OneLogin_Saml2_Utils._normalize_hostname(parts.hostname)
+        if hostname is None:
+            return None
+
+        if port is None:
+            port = 443 if parts.scheme.lower() == "https" else 80
+
+        return {
+            "url": url,
+            "scheme": parts.scheme.lower(),
+            "hostname": hostname,
+            "port": port,
+        }
+
+    @staticmethod
+    def resolve_redirect_url(url, request_data={}):
+        """
+        Resolves a relative redirect target against the current request host.
+
+        Absolute URLs are returned unchanged. Protocol-relative URLs are
+        converted to absolute URLs and must still pass the host allowlist.
+        Relative URLs containing backslashes are rejected because clients can
+        interpret them as a redirect to another host.
+
+        :param url: The redirect target
+        :type url: string
+
+        :param request_data: The request as a dict
+        :type request_data: dict
+
+        :return: The absolute target URL, or None when it cannot be resolved
+        :rtype: string|None
+        """
+        if not isinstance(url, compat.str_type):
+            return None
+        if url != url.strip() or re.search(r"[\x00-\x20\x7f\\]", url) is not None:
+            return None
+        if url.startswith("//"):
+            protocol = "https" if OneLogin_Saml2_Utils.is_https(request_data) else "http"
+            return protocol + ":" + url
+        if url.startswith("/"):
+            try:
+                self_url_host = OneLogin_Saml2_Utils.get_self_url_host(request_data)
+            except Exception:
+                return None
+            return self_url_host + url
+        return url
+
+    @staticmethod
+    def is_safe_redirect_url(url, request_data={}, trusted_domains=None):
+        """
+        Checks whether a redirect target belongs to the SP or a trusted domain.
+
+        The current request host and its subdomains are trusted, together with
+        the configured trusted domains. Scheme and port are intentionally not
+        part of the default host comparison: deployments commonly redirect
+        between subdomains and non-default ports.
+
+        :param url: The redirect target
+        :type url: string
+
+        :param request_data: The request as a dict
+        :type request_data: dict
+
+        :param trusted_domains: Additional trusted domains
+        :type trusted_domains: list|tuple|set|dict|string
+
+        :return: True when the target is safe
+        :rtype: bool
+        """
+        resolved_url = OneLogin_Saml2_Utils.resolve_redirect_url(url, request_data)
+        parsed = OneLogin_Saml2_Utils._parse_http_url(resolved_url)
+        if parsed is None:
+            return False
+
+        current_host = None
+        if "http_host" in request_data or "server_name" in request_data:
+            try:
+                current_host = OneLogin_Saml2_Utils.get_self_host(request_data)
+            except Exception:
+                current_host = None
+        if current_host is not None and "@" not in current_host:
+            try:
+                current_host = OneLogin_Saml2_Utils._normalize_hostname(urlsplit("//" + current_host).hostname)
+            except ValueError:
+                current_host = None
+            if current_host is not None and OneLogin_Saml2_Utils._host_matches(parsed["hostname"], current_host):
+                return True
+
+        for trusted in OneLogin_Saml2_Utils._normalize_trusted_domains(trusted_domains):
+            if trusted["scheme"] is not None and parsed["scheme"] != trusted["scheme"]:
+                continue
+            if trusted["explicit_port"] and parsed["port"] != trusted["port"]:
+                continue
+            if OneLogin_Saml2_Utils._host_matches(parsed["hostname"], trusted["host"], trusted["allow_subdomains"]):
+                return True
+        return False
+
+    @staticmethod
+    def get_safe_redirect_url(url, request_data={}, trusted_domains=None, default_url=None):
+        """
+        Returns a safe redirect target, falling back to ``default_url``.
+
+        :param url: The requested redirect target
+        :type url: string
+
+        :param request_data: The request as a dict
+        :type request_data: dict
+
+        :param trusted_domains: Additional trusted domains
+        :type trusted_domains: list|tuple|set|dict|string
+
+        :param default_url: URL returned when ``url`` is not trusted
+        :type default_url: string
+
+        :return: A safe redirect target
+        :rtype: string
+        """
+        resolved_url = OneLogin_Saml2_Utils.resolve_redirect_url(url, request_data)
+        if resolved_url is not None and OneLogin_Saml2_Utils.is_safe_redirect_url(resolved_url, request_data, trusted_domains):
+            return resolved_url
+        return default_url
+
+    # Backwards/forwards compatible aliases for callers checking redirect safety.
+    validate_redirect_url = is_safe_redirect_url
+    is_trusted_redirect_url = is_safe_redirect_url
 
     @staticmethod
     def get_self_url_host(request_data):

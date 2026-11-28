@@ -37,7 +37,7 @@ class OneLogin_Saml2_Auth(object):
     logout_response_class = OneLogin_Saml2_Logout_Response
     response_class = OneLogin_Saml2_Response
 
-    def __init__(self, request_data, old_settings=None, custom_base_path=None):
+    def __init__(self, request_data, old_settings=None, custom_base_path=None, trusted_domains=None):
         """
         Initializes the SP SAML instance.
 
@@ -49,6 +49,10 @@ class OneLogin_Saml2_Auth(object):
 
         :param custom_base_path: Optional. Path where are stored the settings file and the cert folder
         :type custom_base_path: string
+
+        :param trusted_domains: Optional. Additional domains that are allowed as
+            post-login/post-logout redirect targets.
+        :type trusted_domains: list|string
         """
         self._request_data = request_data
         if isinstance(old_settings, OneLogin_Saml2_Settings):
@@ -75,6 +79,7 @@ class OneLogin_Saml2_Auth(object):
         self._last_response = None
         self._last_response_in_response_to = None
         self._last_assertion_not_on_or_after = None
+        self._trusted_domains = trusted_domains
 
     def get_settings(self):
         """
@@ -93,6 +98,149 @@ class OneLogin_Saml2_Auth(object):
         """
         assert isinstance(value, bool)
         self._settings.set_strict(value)
+
+    def set_trusted_domains(self, trusted_domains):
+        """
+        Sets additional domains that are allowed as redirect targets.
+
+        :param trusted_domains: Trusted domains or origins
+        :type trusted_domains: list|string
+        """
+        self._trusted_domains = trusted_domains
+
+    def get_trusted_domains(self):
+        """
+        Returns the configured trusted redirect domains.
+
+        :return: Trusted domains
+        :rtype: list
+        """
+        security = self._settings.get_security_data()
+        sp_data = self._settings.get_sp_data()
+        trusted_domains = []
+
+        for source in (self._trusted_domains, sp_data, security):
+            if not source:
+                continue
+            if isinstance(source, dict):
+                if any(key in source for key in ("domain", "host", "name", "url", "origin")) and not any(key in source for key in ("trustedDomains", "trusted_domains", "allowedRedirectDomains")):
+                    trusted_domains.append(source)
+                    continue
+                for setting in (
+                    "trustedDomains",
+                    "trusted_domains",
+                    "trustedRedirectDomains",
+                    "trusted_redirect_domains",
+                    "allowedRedirectDomains",
+                    "allowed_redirect_domains",
+                    "allowedDomains",
+                    "allowed_domains",
+                    "redirectDomains",
+                    "redirect_domains",
+                    "relayStateDomains",
+                    "relay_state_domains",
+                    "trustedHosts",
+                    "trusted_hosts",
+                    "allowedHosts",
+                    "allowed_hosts",
+                    "trustedRedirectUrls",
+                    "trusted_redirect_urls",
+                    "trustedUrls",
+                    "trusted_urls",
+                    "allowedUrls",
+                    "allowed_urls",
+                    "allowedRedirectUrls",
+                    "allowed_redirect_urls",
+                    "allowedRedirectHosts",
+                    "allowed_redirect_hosts",
+                    "trustedRedirectHosts",
+                    "trusted_redirect_hosts",
+                    "trustedOrigins",
+                    "trusted_origins",
+                    "allowedOrigins",
+                    "allowed_origins",
+                    "trustedRedirectOrigins",
+                    "trusted_redirect_origins",
+                    "allowedRedirectOrigins",
+                    "allowed_redirect_origins",
+                    "redirectAllowlist",
+                    "redirect_allowlist",
+                ):
+                    if source.get(setting):
+                        value = source[setting]
+                        if isinstance(value, (list, tuple, set)):
+                            trusted_domains.extend(value)
+                        else:
+                            trusted_domains.append(value)
+            else:
+                if isinstance(source, (list, tuple, set)):
+                    trusted_domains.extend(source)
+                else:
+                    trusted_domains.append(source)
+
+        # SP endpoints always belong to the service provider, even when the
+        # request arrives through a different host name (proxy, custom domain).
+        for url in (
+            sp_data.get("entityId"),
+            sp_data.get("assertionConsumerService", {}).get("url"),
+            sp_data.get("singleLogoutService", {}).get("url"),
+        ):
+            if url:
+                trusted_domains.append(url)
+
+        return trusted_domains
+
+    def get_default_redirect_url(self):
+        """
+        Returns the default URL used when a redirect target is not trusted.
+
+        :return: Default redirect URL
+        :rtype: string
+        """
+        security = self._settings.get_security_data()
+        for setting in ("defaultRedirectUrl", "defaultRedirectURL", "default_redirect_url", "defaultUrl", "default_url"):
+            if security.get(setting):
+                return security[setting]
+        try:
+            default_url = OneLogin_Saml2_Utils.get_self_url_no_query(self._request_data)
+            if OneLogin_Saml2_Utils._parse_http_url(default_url) is not None:
+                return default_url
+        except Exception:
+            pass
+
+        sp_data = self._settings.get_sp_data()
+        for url in (
+            sp_data.get("assertionConsumerService", {}).get("url"),
+            sp_data.get("singleLogoutService", {}).get("url"),
+            sp_data.get("entityId"),
+        ):
+            if url and OneLogin_Saml2_Utils._parse_http_url(url) is not None:
+                return url
+        return "/"
+
+    def _get_idp_redirect_domains(self):
+        """
+        Returns IdP redirect endpoints, which must remain usable by login/logout.
+        """
+        idp_data = self._settings.get_idp_data()
+        endpoints = []
+        sso_url = idp_data.get("singleSignOnService", {}).get("url")
+        if sso_url:
+            endpoints.append(sso_url)
+        slo_data = idp_data.get("singleLogoutService", {})
+        for key in ("url", "responseUrl"):
+            if slo_data.get(key):
+                endpoints.append(slo_data[key])
+        return endpoints
+
+    def _get_safe_redirect_url(self, url):
+        """
+        Validates a redirect target and returns the default URL as fallback.
+        """
+        trusted_domains = self.get_trusted_domains()
+        trusted_domains.extend(self._get_idp_redirect_domains())
+        default_url = self.get_default_redirect_url()
+        return OneLogin_Saml2_Utils.get_safe_redirect_url(url, self._request_data, trusted_domains, default_url)
 
     def store_valid_response(self, response):
         self._attributes = response.get_attributes()
@@ -212,8 +360,15 @@ class OneLogin_Saml2_Auth(object):
 
         :returns: Redirection URL
         """
-        if url is None and "RelayState" in self._request_data["get_data"]:
-            url = self._request_data["get_data"]["RelayState"]
+        get_data = self._request_data.get("get_data", {})
+        relay_state = get_data.get("RelayState") if get_data else None
+
+        if url is None:
+            url = relay_state
+        if url is None:
+            url = self.get_default_redirect_url()
+        else:
+            url = self._get_safe_redirect_url(url)
         return OneLogin_Saml2_Utils.redirect(url, parameters, request_data=self._request_data)
 
     def is_authenticated(self):
@@ -418,7 +573,7 @@ class OneLogin_Saml2_Auth(object):
         parameters = {"SAMLRequest": saml_request}
 
         if return_to is not None:
-            parameters["RelayState"] = return_to
+            parameters["RelayState"] = self._get_safe_redirect_url(return_to)
         else:
             parameters["RelayState"] = OneLogin_Saml2_Utils.get_self_url_no_query(self._request_data)
 
@@ -467,7 +622,7 @@ class OneLogin_Saml2_Auth(object):
 
         parameters = {"SAMLRequest": logout_request.get_request()}
         if return_to is not None:
-            parameters["RelayState"] = return_to
+            parameters["RelayState"] = self._get_safe_redirect_url(return_to)
         else:
             parameters["RelayState"] = OneLogin_Saml2_Utils.get_self_url_no_query(self._request_data)
 

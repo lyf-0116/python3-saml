@@ -247,6 +247,7 @@ class OneLogin_Saml2_Settings(object):
         self._security = settings.get('security', {})
         self._contacts = settings.get('contactPerson', {})
         self._organization = settings.get('organization', {})
+        self._merge_trusted_domain_settings(settings)
         self._add_default_values()
 
         self._errors = []
@@ -355,6 +356,41 @@ class OneLogin_Saml2_Settings(object):
         self._security.setdefault('requestedAuthnContext', True)
         self._security.setdefault('requestedAuthnContextComparison', 'exact')
         self._security.setdefault('failOnAuthnContextMismatch', False)
+        self._security.setdefault('trustedDomains', [])
+
+    def _merge_trusted_domain_settings(self, settings):
+        """
+        Merges trusted redirect domain aliases into ``security.trustedDomains``.
+
+        Accepting aliases keeps existing configurations working while exposing
+        one canonical setting to the rest of the toolkit.
+        """
+        aliases = (
+            "trustedDomains", "trusted_domains", "trustedRedirectDomains", "trusted_redirect_domains",
+            "allowedRedirectDomains", "allowed_redirect_domains", "allowedDomains", "allowed_domains",
+            "redirectDomains", "redirect_domains", "relayStateDomains", "relay_state_domains",
+            "trustedHosts", "trusted_hosts", "allowedHosts", "allowed_hosts",
+            "trustedRedirectUrls", "trusted_redirect_urls", "trustedUrls", "trusted_urls",
+            "allowedUrls", "allowed_urls", "allowedRedirectUrls", "allowed_redirect_urls",
+            "allowedRedirectHosts", "allowed_redirect_hosts", "trustedRedirectHosts",
+            "trusted_redirect_hosts", "trustedOrigins", "trusted_origins", "allowedOrigins",
+            "allowed_origins", "trustedRedirectOrigins", "trusted_redirect_origins",
+            "allowedRedirectOrigins", "allowed_redirect_origins", "redirectAllowlist",
+            "redirect_allowlist",
+        )
+        values = []
+        for source in (self._security, self._sp, settings):
+            if not isinstance(source, dict):
+                continue
+            for alias in aliases:
+                if alias in source and source[alias] is not None:
+                    value = source[alias]
+                    if isinstance(value, (list, tuple, set)):
+                        values.extend(value)
+                    else:
+                        values.append(value)
+        if values:
+            self._security["trustedDomains"] = values
 
     def check_settings(self, settings):
         """

@@ -152,6 +152,27 @@ on HTTP-POST binding, you can't trust the RelayState so before
 executing the validation, you need to verify that its value belong
 a trusted and expected URL.
 
+The toolkit validates ``RelayState`` before using it as a redirect target in
+``OneLogin_Saml2_Auth.redirect_to`` and in the ``login``/``logout`` helpers.
+The current host, the SP endpoints and any configured trusted domains are
+allowed; subdomains and non-default ports are accepted so existing deep links
+keep working. When the value is not trusted, the request is sent to the
+default application URL instead of raising an error.
+
+Trusted domains can be configured under ``security``:
+
+```json
+{
+    "security": {
+        "trustedDomains": ["example.com", "https://app.example.net:8443"]
+    }
+}
+```
+
+Bare domain entries also match their subdomains. Entries with an explicit
+scheme or port are restricted to that scheme or port. The redirect target can
+also be overridden with ``security.defaultRedirectUrl``.
+
 Read more about Open Redirect [CWE-601](https://cwe.mitre.org/data/definitions/601.html).
 
 ### Avoiding Replay attacks ###
